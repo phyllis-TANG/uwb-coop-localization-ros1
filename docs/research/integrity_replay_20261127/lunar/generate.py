@@ -150,7 +150,7 @@ def geometry(terrain, output_dir):
     return t[::20],xyz[::20],stats
 
 
-def build(source_dir, output_dir):
+def build(source_dir, output_dir, seeds=SEEDS):
     for name, expected in SOURCE_HASHES.items():
         actual = sha(source_dir / name)
         if actual != expected:
@@ -179,7 +179,7 @@ def build(source_dir, output_dir):
             true_ranges.append(this_ranges);statuses.append(this_status)
         st=np.array(statuses)
         true_ranges=np.array(true_ranges)
-        for si,seed in enumerate(SEEDS,start=1):
+        for si,seed in enumerate(seeds,start=1):
             rng=np.random.Generator(np.random.PCG64(seed))
             # Exact same draws across layouts and paired conditions; truth and intervention labels are saved separately.
             prior=xyz[0,:,:2]+rng.normal(0,SIGMAS["sigma_prior"],(2,2))
@@ -200,7 +200,7 @@ def build(source_dir, output_dir):
                 manifest.append(dict(run=run,seed=seed,observation_sha256=sha(op),reference_sha256=sha(rp)))
     table(output_dir/'link_geometry.csv',geom)
     table(output_dir/'manifest.csv',manifest)
-    meta.update(terrain_sha256=sha(source_dir/"terrain.npz"),raw_cloud_sha256=sha(source_dir/"CLOUD_SUPPORT.npz"),layouts=LAYOUTS,antenna_height_m=1.16,anchor_mast_height_m=1.20,seed_list=SEEDS,
+    meta.update(terrain_sha256=sha(source_dir/"terrain.npz"),raw_cloud_sha256=sha(source_dir/"CLOUD_SUPPORT.npz"),layouts=LAYOUTS,antenna_height_m=1.16,anchor_mast_height_m=1.20,seed_list=list(seeds),
                 epochs_per_run=len(times),runs=len(manifest),unique_link_segments=len(geom),
                 link_status_counts={lab:sum(row["status"]==lab for row in geom) for lab in ("LOS","NLOS","unknown")},
                 min_vertical_clearance_m=min(r["min_vertical_clearance_m"] for r in geom if r["min_vertical_clearance_m"] is not None))
