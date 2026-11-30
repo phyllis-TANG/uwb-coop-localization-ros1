@@ -1,0 +1,13 @@
+{
+  "seed_first": 2026112901, "seed_last_inclusive": 2026112950,
+  "scenes": ["nominal", "wall", "peer_step", "peer_ramp"],
+  "plot": [2026112901, "peer_step"],
+  "fault_interval_half_open_s": [24,38],
+  "methods": ["none","nine","selective"], "prior": "feedback", "modes": 11,
+  "primary_risk": 0.01, "sensitivity_risk": 0.00001,
+  "limits_m": [0.1,0.5,1,5,10], "primary_limit_m": 0.5,
+  "source_s": "1..63 inclusive", "clock": "20 Hz [0,64), including startup",
+  "display": "fixed centre, HPL plus 0.5 m/s times source age, valid through age 2.00 s inclusive, newer alert revokes immediately",
+  "ready": "FIFO, latest required receipt plus measured method wall time, no additional transport",
+  "scores": "PE strictly greater than HPL among issued, availability when valid and HPL <= AL. Median within-epoch signed selective minus comparator differences on pairwise common issued epochs, by robot. Fault gained and lost ticks counted separately. Detection first fault-period matching mode or fault alert, recovery first post-clear fresh accepted unaugmented solution. Report absent events."
+}
