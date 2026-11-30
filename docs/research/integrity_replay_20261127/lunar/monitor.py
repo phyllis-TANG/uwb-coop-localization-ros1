@@ -34,6 +34,11 @@ class Config:
     information_floor: float = 1.0       # minimum marginal position precision, m^{-2}
     max_condition: float = 1e5
     blind: bool = False
+    # Defaults preserve the published 20261127 entry points.
+    common: bool = False
+    guard: bool = True
+    feedback: bool = False
+    mode_count: int = 11
     gn_steps: int = 32
     gn_tol: float = 1e-6
 
@@ -69,6 +74,13 @@ class Window:
         self.linear = np.zeros((p+nb,p+nb))
         self.linear[:p,:p] = self.a/self.scale[:,None]
         self.y = np.r_[self.target/self.scale,np.zeros(nb)]
+        self.prior_bias = np.zeros(4)
+        if 'prior_cov' in frames[0]:
+            first = frames[0]
+            self.linear[:4,:4] = np.linalg.solve(np.linalg.cholesky(first['prior_cov']), np.eye(4))
+            self.y[:4] = self.linear[:4,:4] @ first['prior_mean']
+            self.prior_bias = first['prior_bias']
+
         self.bias_jac = np.zeros((9*n,nb))
         self.data_rows = np.ones(p+nb,dtype=bool)
         self.data_rows[:4] = False
@@ -163,6 +175,7 @@ class Window:
         gain[:,self.size+np.flatnonzero(used)] = left @ j.T
         cov = gain @ gain.T
         raw_gain = gain[:,self.size:]/np.tile(self.rscale,n)
+        prior_gain = gain[:,:4] @ self.linear[:4,:4]
         measured_info = None
         if not excluded:
             # Profile prior-free range/motion information over all nuisance
@@ -179,7 +192,15 @@ class Window:
             measured_info = np.linalg.eigvalsh(projected.T@projected)
         return dict(xy=state[p-4:p].copy(),gain=gain,raw_gain=raw_gain,
                     sigma=np.sqrt(np.diag(cov)),cov=cov,measured_info=measured_info,
-                    bound=self.cfg.residual_bound*np.abs(raw_gain).sum(axis=1))
+                    prior_gain=prior_gain, bound=self.cfg.residual_bound*np.abs(raw_gain).sum(axis=1)
+                    + np.abs(prior_gain) @ self.prior_bias)
+
+
+def _thresholds(primary, subs, cfg, prior_bias):
+    scale = -ndtri(cfg.pfa/(2*4*len(subs)))
+    return np.array([scale*np.linalg.norm(primary['gain']-s['gain'],axis=1)
+                     + cfg.residual_bound*np.abs(primary['raw_gain']-s['raw_gain']).sum(axis=1)
+                     + np.abs(primary['prior_gain']-s['prior_gain']) @ prior_bias for s in subs])
 
 
 def _risk_envelope(primary, subs, thresholds, cfg):
@@ -207,8 +228,8 @@ def _shadow_guard(public_xy, shadows, cfg):
     # the nominal one). No conditioning on the selected world's correctness.
     axis_risk = cfg.phmi/2
     nominal_alpha = axis_risk/2
-    fault_alpha = min(.999,axis_risk/(2*len(NAMES)*cfg.fault_prior))
-    factors = [-ndtri(nominal_alpha/2)] + [-ndtri(fault_alpha/2)]*len(NAMES)
+    fault_alpha = min(.999,axis_risk/(2*cfg.mode_count*cfg.fault_prior))
+    factors = [-ndtri(nominal_alpha/2)] + [-ndtri(fault_alpha/2)]*cfg.mode_count
     return np.max([np.abs(public_xy-s['xy'])+s['bound']+k*s['sigma']
                    for k,s in zip(factors,shadows)],axis=0)
 
@@ -222,6 +243,10 @@ class Monitor:
         self.frames = deque(maxlen=self.cfg.window)
         self.first_t = self.last_t = None
         self.active = {}
+        if self.cfg.mode_count not in (9, 11):
+            raise ValueError("mode_count must be 9 or 11")
+        self.names = NAMES[:self.cfg.mode_count]
+        self.boundary_status = "survey"
         if self.cfg.blind and self.cfg.max_augmented != 2:
             raise ValueError('blind mode uses a fixed nine-link state')
         scales = [self.cfg.initial_sigma,self.cfg.odom_sigma,self.cfg.bias_walk_sigma,
@@ -229,8 +254,35 @@ class Monitor:
         if not all(np.isfinite(scales)) or min(scales)<=0 or self.cfg.window<1:
             raise ValueError('invalid measurement scales or window length')
         if not (0 < self.cfg.phmi < 1 and 0 < self.cfg.pfa < 1 and
-                0 < self.cfg.fault_prior*len(NAMES) < 1):
+                0 < self.cfg.fault_prior*len(self.names) < 1):
             raise ValueError('invalid scenario risk parameters')
+
+    def _advance_boundary(self, old, new):
+        """Assimilate only the outgoing epoch in a shared, gated position prior."""
+        c = self.cfg
+        mean, cov, bias = old['prior_mean'], old['prior_cov'], old['prior_bias']
+        status = 'no_current_ranges'
+        if np.isfinite(old['ranges']).any():
+            try:
+                w = Window([old], self.anchors, c, {})
+                full = w.fit(())
+                eig = full['measured_info']
+                status = 'weak_geometry'
+                if eig[0] >= c.information_floor and eig[-1]/eig[0] <= c.max_condition:
+                    subs = [w.fit(MODES[k]) for k in self.names]
+                    thresholds = _thresholds(full, subs, c, bias)
+                    status = 'ss_alert'
+                    if all(np.all(np.abs(full['xy']-sub['xy']) <= th)
+                           for sub, th in zip(subs, thresholds)):
+                        mean, cov, bias = full['xy'], full['cov'], full['bound']
+                        status = 'accepted'
+            except (ArithmeticError, np.linalg.LinAlgError):
+                status = 'numerical_alert'
+        dt = new['t'] - old['t']
+        new.update(prior_mean=mean + new['odom'],
+                   prior_cov=cov + np.eye(4)*c.odom_sigma**2*dt,
+                   prior_bias=bias.copy())
+        self.boundary_status = status
 
     def step(self,t,ranges,odom,heights=None):
         t = float(t)
@@ -247,10 +299,18 @@ class Monitor:
                 self.active = {name:t for name in NAMES[:9]}
         self.last_t = t
         self.dr += odom
-        self.frames.append(dict(t=t,ranges=r.copy(),heights=h.copy(),odom=odom.copy(),
-                                dr=self.dr.copy(),elapsed=t-self.first_t))
+        frame = dict(t=t,ranges=r.copy(),heights=h.copy(),odom=odom.copy(),
+                                dr=self.dr.copy(),elapsed=t-self.first_t)
+        if self.cfg.feedback:
+            if not self.frames:
+                frame.update(prior_mean=self.dr.copy(), prior_cov=np.eye(4)*self.cfg.initial_sigma**2,
+                             prior_bias=np.zeros(4))
+            elif len(self.frames) == self.cfg.window:
+                new_first = self.frames[1] if len(self.frames)>1 else frame
+                self._advance_boundary(self.frames[0], new_first)
+        self.frames.append(frame)
         out = dict(t=t,xy=self.dr.reshape(2,2).tolist(),hpl=[None,None],
-                   status='no_current_ranges',fd_pass=False,augmented=list(self.active),
+                   boundary_status=self.boundary_status,status='no_current_ranges',fd_pass=False,augmented=list(self.active),
                    selected=[],test_ratio=None,condition=None,min_information=None,
                    limiting_mode=None,hpl_mixture=None,hpl_guard=None)
         if not np.isfinite(r).any():
@@ -269,7 +329,14 @@ class Monitor:
                 # The blind comparator reproduces a fixed nine-bias architecture
                 # with its specified priors. Log its prior-free diagnostic too.
                 eig = (1/np.linalg.eigvalsh(primary['cov'])[::-1]
-                       if c.blind else primary['measured_info'])
+                       if c.blind or c.common else primary['measured_info'])
+                if c.common:
+                    # Same position-precision gate in all three augmented models.
+                    # Check physical range geometry separately without bias priors.
+                    geom = (Window(frames,self.anchors,c,{}).fit(()) if active else primary)['measured_info']
+                    if geom[0] < c.information_floor or geom[-1]/geom[0] > c.max_condition:
+                        out['status'] = 'weak_geometry'
+                        return out
                 out['condition'] = float(eig[-1]/max(1.e-15,eig[0]))
                 out['min_information'] = float(eig[0])
                 out['prior_free_information'] = float(primary['measured_info'][0])
@@ -278,34 +345,31 @@ class Monitor:
                     return out
                 # Accepted augmented groups have a bias model; overlapping but
                 # distinct faults continue to have a leave-mode-out test.
-                rem = list(NAMES) if c.blind else [k for k in NAMES if k not in active]
+                rem = list(self.names) if c.blind or c.common else [k for k in self.names if k not in active]
                 subs = [window.fit(MODES[k]) for k in rem]
                 if not active:
                     shadow_bank = [primary,*subs]
                 # Divide joint nominal stage PFA across all vehicle axes and
                 # modes. Adaptively revisiting this test is not a global PFA proof.
-                scale = -ndtri(c.pfa/(2*4*len(rem)))
-                thresholds = np.array([scale*np.linalg.norm(primary['gain']-s['gain'],axis=1)
-                    + c.residual_bound*np.abs(primary['raw_gain']-s['raw_gain']).sum(axis=1)
-                    for s in subs])
+                thresholds = _thresholds(primary, subs, c, window.prior_bias)
                 separation = np.stack([np.abs(primary['xy']-s['xy']) for s in subs])
                 ratio = separation/np.maximum(thresholds,1e-12)
                 k = int(np.unravel_index(np.argmax(ratio),ratio.shape)[0])
                 peak = float(ratio.max())
                 out.update(test_ratio=peak,limiting_mode=rem[k])
                 if peak<=1.:
-                    if shadow_bank is None:
+                    if c.guard and shadow_bank is None:
                         w0 = Window(frames,self.anchors,c,{})
-                        shadow_bank=[w0.fit(())]+[w0.fit(MODES[key]) for key in NAMES]
+                        shadow_bank=[w0.fit(())]+[w0.fit(MODES[key]) for key in self.names]
                     level = _risk_envelope(primary,subs,thresholds,c)
-                    guard = _shadow_guard(primary['xy'],shadow_bank,c)
+                    guard = _shadow_guard(primary['xy'],shadow_bank,c) if c.guard else np.zeros(4)
                     out.update(hpl=np.linalg.norm(np.maximum(level,guard).reshape(2,2),axis=1).tolist(),
                                hpl_mixture=np.linalg.norm(level.reshape(2,2),axis=1).tolist(),
-                               hpl_guard=np.linalg.norm(guard.reshape(2,2),axis=1).tolist(),
+                               hpl_guard=np.linalg.norm(guard.reshape(2,2),axis=1).tolist() if c.guard else None,
                                status='accepted',fd_pass=True,augmented=list(active))
                     self.active = active
                     return out
-                if c.blind or len(active)>=c.max_augmented:
+                if c.blind or rem[k] in active or len(active)>=c.max_augmented:
                     out['status']='ss_alert'
                     return out
                 key=rem[k]
